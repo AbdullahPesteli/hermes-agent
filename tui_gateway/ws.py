@@ -113,6 +113,23 @@ _WS_WAITING_READ_LIMIT = 8
 # Bounded under the Desktop's 30 s request deadline; a start still running then is refused
 # retryably (``runtime_draining``).
 _WS_PROFILE_START_WAIT_S = 20.0
+# Light verbs. ``file.attach`` / ``image.attach_bytes`` copy a file into the profile's ``attachments/`` (1-13 ms of
+# handler work) and ``commands.catalog`` / ``complete.slash`` read the palette, yet on the serial lane they queue
+# behind whatever slow control the same socket sent first (a 12 s ``session.resume`` of another chat, a 2-15 s
+# ``commands.catalog`` in a gateway running 300+ threads) until the client's 30 s deadline fires
+# (``request timed out after 30s: file.attach``). The reader hands an eligible frame to a small lane of its own.
+# Eligible = it routes to this authority itself (a ``profile`` selector resolves its sibling in dispatch order),
+# carries at most ``_WS_LIGHT_LANE_MAX_PAYLOAD`` inline bytes, and, when it names a session, the socket is attached
+# to that session and NO earlier frame for it is still queued or running on the serial lane. That last rule keeps a
+# session's own order (resume, detach, prompt.submit before an attach); the serial lane in turn waits for the
+# session's running light work before it starts the next frame naming it. Everything else keeps the serial lane.
+# Bounded per socket and per gateway, because each frame takes a default-executor worker.
+_WS_LIGHT_LANE_METHODS = {"file.attach": True, "image.attach_bytes": True,
+                          "commands.catalog": False, "complete.slash": False}  # method -> must name a session
+_WS_LIGHT_LANE_MAX = 4
+_WS_LIGHT_LANE_MAX_GLOBAL = 8
+_WS_LIGHT_LANE_MAX_PAYLOAD = 1 << 20
+_light_inflight = 0  # event-loop thread only
 # A viewer's answer to an open server→client request (its response frame, a batch clarify's
 # ``clarify.lock``) settles in memory and never queues: the serial lane may be running the very handler
 # that waits for it (a plugin slash command's ``ctx.ask_choice`` under ``slash.exec``).
@@ -435,6 +452,60 @@ class _SendFailed(Exception):
     """Raised by handle_ws._reply when a reply could not be written: ends the read loop."""
 
 
+
+def _frame_session(req: Any) -> str | None:
+    params = req.get("params") if isinstance(req, dict) else None
+    sid = params.get("session_id") if isinstance(params, dict) else None
+    return sid if isinstance(sid, str) and sid else None
+
+
+class _SerialClaims:
+    """Which sessions have frames queued or running on one socket's serial lane. One claim per frame, released
+    once by whichever path ends the frame (answered, dropped, cancelled, discarded), so the count can neither
+    leak twice nor go negative."""
+
+    def __init__(self) -> None:
+        self._frames: dict[int, str] = {}
+        self._open: collections.Counter = collections.Counter()
+
+    def enter(self, req: Any) -> None:
+        sid = _frame_session(req)
+        if sid and id(req) not in self._frames:
+            self._frames[id(req)] = sid
+            self._open[sid] += 1
+
+    def done(self, req: Any) -> None:
+        sid = self._frames.pop(id(req), None)
+        if sid:
+            self._open[sid] -= 1
+            if self._open[sid] <= 0:
+                del self._open[sid]
+
+    def busy(self, sid: str) -> bool:
+        return self._open.get(sid, 0) > 0
+
+
+def _keep_cancellation(cancelled: bool) -> None:
+    """Re-raise a shutdown's cancellation once the teardown that it interrupted has finished."""
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+def _light_frame_ok(req: Any, connection: Any, claims: _SerialClaims) -> bool:
+    """Whether *req* may run on the light lane: a light verb routed to this authority itself, with a bounded
+    inline payload, that names no session or one this socket is attached to with nothing earlier queued for it."""
+    needs_session = _WS_LIGHT_LANE_METHODS.get(req.get("method")) if isinstance(req, dict) else None
+    params = req.get("params") if needs_session is not None else None
+    if not isinstance(params, dict) or params.get("profile"):
+        return False
+    if any(isinstance(params.get(k), str) and len(params[k]) > _WS_LIGHT_LANE_MAX_PAYLOAD
+           for k in ("data_url", "content_base64", "data")):
+        return False
+    sid = params.get("session_id")
+    if sid is None or sid == "":
+        return not needs_session
+    return isinstance(sid, str) and sid in connection.subscriptions and not claims.busy(sid)
+
 async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: str | None = None,
                     operator: bool = False) -> None:
     """Run one WebSocket session. Wire-compatible with ``tui_gateway.entry``. *auth_identity* is the server-minted
@@ -461,6 +532,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
     dispatcher: asyncio.Task | None = None
     concurrent_reads: set[asyncio.Task] = set()
     started_reads: set[asyncio.Task] = set()
+    light_tasks: set[asyncio.Task] = set()
+    light_by_session: dict[str, set[asyncio.Task]] = {}
+    claims = _SerialClaims()
     concurrent_read_slots = asyncio.Semaphore(_WS_CONCURRENT_READ_LIMIT)
     # Running + waiting reads: taken by the reader before a read is queued, so a flood parks it.
     read_admission = asyncio.Semaphore(_WS_CONCURRENT_READ_LIMIT + _WS_WAITING_READ_LIMIT)
@@ -528,6 +602,48 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         with contextlib.suppress(asyncio.CancelledError, _SendFailed):
             task.result()
 
+    async def _settle_light(sid: str | None) -> None:
+        """A serial frame naming a session starts after that session's running light work."""
+        if sid and light_by_session.get(sid):
+            await asyncio.gather(*list(light_by_session[sid]), return_exceptions=True)
+
+    def _light_lane_eligible(req: Any) -> bool:
+        return (authority_connection is not None and not send_failed.done() and not client_gone.is_set()
+                and len(light_tasks) < _WS_LIGHT_LANE_MAX and _light_inflight < _WS_LIGHT_LANE_MAX_GLOBAL
+                and _light_frame_ok(req, authority_connection, claims))
+
+    async def _dispatch_light(req: Any) -> None:
+        try:
+            await _dispatch_one(req)
+        except _SendFailed:
+            if not send_failed.done():
+                send_failed.set_result(None)
+            raise
+
+    def _start_light(req: Any) -> None:
+        global _light_inflight
+        sid = _frame_session(req)
+        # The gateway-wide slot is taken here, in the reader's own step, not when the task first runs: the next
+        # frame is admitted against the count in the same loop turn. Released by the done callback, which runs
+        # for a task cancelled before it ever started too.
+        _light_inflight += 1
+        task = asyncio.create_task(_dispatch_light(req))
+        light_tasks.add(task)
+        if sid:
+            light_by_session.setdefault(sid, set()).add(task)
+
+        def _finish(done: asyncio.Task) -> None:
+            global _light_inflight
+            _light_inflight -= 1
+            light_tasks.discard(done)
+            if sid and sid in light_by_session:
+                light_by_session[sid].discard(done)
+                if not light_by_session[sid]:
+                    del light_by_session[sid]
+            with contextlib.suppress(asyncio.CancelledError, _SendFailed):
+                done.result()
+        task.add_done_callback(_finish)
+
     async def _dispatch_after_start(key: str, started: asyncio.Event) -> None:
         """Dispatch the frames held for one start, in arrival order, once it ends or the wait runs out
         (the authority then refuses a profile still starting retryably). A frame for that profile read
@@ -543,12 +659,15 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             del held_waiting[key]  # dispatching from here on: a later disconnect lets these frames finish
             frames = held[key]
             if key in held_dropped:
-                for _ in frames:
+                for dropped in frames:
                     held_room.release()
+                    claims.done(dropped)
                 frames.clear()
             while frames:
+                sid = _frame_session(frames[0])
+                await _settle_light(sid)
                 await _dispatch_one(frames[0])
-                frames.popleft()
+                claims.done(frames.popleft())
                 held_room.release()
         except _SendFailed:
             if not send_failed.done():
@@ -556,7 +675,8 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         finally:
             held_waiting.pop(key, None)  # cancelled while waiting (server shutdown)
             held_dropped.discard(key)
-            del held[key]
+            for left in held.pop(key):  # a send failure or a shutdown leaves frames nobody will dispatch
+                claims.done(left)
 
     async def _hold_for_profile_start(req: Any) -> bool:
         if authority_connection is None or authority_connection.awaits_profile_start(req, held) is None:
@@ -603,25 +723,41 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
     async def _dispatch_loop() -> None:
         """Dispatch controls in arrival order; bounded expensive read-only projections run alongside them."""
         while (req := await _next_request()) is not stop:
-            req_method = req.get("method") if isinstance(req, dict) else None
-            if req_method in _WS_CONCURRENT_READ_METHODS:
-                task = asyncio.create_task(_dispatch_concurrent_read(req))
-                concurrent_reads.add(task)
-                task.add_done_callback(_finish_concurrent_read)
-                continue
-            if await _hold_for_profile_start(req):
-                continue
-            await _dispatch_one(req)
+            sid = _frame_session(req)
+            held_for_start = False
+            try:
+                await _settle_light(sid)
+                req_method = req.get("method") if isinstance(req, dict) else None
+                if req_method in _WS_CONCURRENT_READ_METHODS:
+                    task = asyncio.create_task(_dispatch_concurrent_read(req))
+                    concurrent_reads.add(task)
+                    task.add_done_callback(_finish_concurrent_read)
+                    continue
+                if await _hold_for_profile_start(req):
+                    held_for_start = True  # the start's lane settles this frame
+                    continue
+                await _dispatch_one(req)
+            finally:
+                if not held_for_start:
+                    claims.done(req)
 
     async def _queue_request(req: Any) -> None:
         if _answers_open_request(req):
             await _dispatch_one(req)
             return
+        if _light_lane_eligible(req):
+            _start_light(req)
+            return
         if isinstance(req, dict) and req.get("method") in _WS_CONCURRENT_READ_METHODS:
             # A read past the waiting cap parks the reader, as the serial lane did; released
             # when its task ends (a read cancelled before it ran releases it too).
             await _unless_dispatch_failed(read_admission.acquire())
-        await _unless_dispatch_failed(pending.put(req))
+        claims.enter(req)  # before the put: the dispatcher may take the frame the moment it lands
+        try:
+            await _unless_dispatch_failed(pending.put(req))
+        except BaseException:
+            claims.done(req)
+            raise
 
     async def _end_reads() -> None:
         """Reads that never started are dropped (their client is gone); started ones finish before the
@@ -631,7 +767,29 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         for read in concurrent_reads:
             if shutting_down or read not in started_reads:
                 read.cancel()
-        await asyncio.gather(*concurrent_reads, return_exceptions=True)
+        for light in light_tasks:  # a started copy finishes (it is mid-write); only a shutdown cancels it
+            if shutting_down:
+                light.cancel()
+        drain = asyncio.gather(*concurrent_reads, *light_tasks, return_exceptions=True)
+        try:
+            await drain
+        except asyncio.CancelledError:
+            # Cancelled while draining (server shutdown): gather cancels its children; wait until they are
+            # really gone so no task outlives the connection, then let the caller finish the teardown.
+            for child in (*concurrent_reads, *light_tasks):
+                child.cancel()
+            await asyncio.gather(*concurrent_reads, *light_tasks, return_exceptions=True)
+            raise
+
+    async def _drain_lanes() -> bool:
+        """End the read and held lanes; True when a shutdown cancelled one, so the teardown below still runs."""
+        cancelled = False
+        for drain in (_end_reads, _end_held):
+            try:
+                await drain()
+            except asyncio.CancelledError:
+                cancelled = True
+        return cancelled
 
     async def _unless_dispatch_failed(aw: Any) -> Any:
         """Await *aw*, or raise _SendFailed once a reply could not be sent (the dispatcher ended on one,
@@ -736,8 +894,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             failure = None if dispatcher.cancelled() else dispatcher.exception()
             if failure is not None and not isinstance(failure, _SendFailed):
                 _log.error("ws dispatcher failed peer=%s", peer, exc_info=failure)
-        await _end_reads()
-        await _end_held()
+        drain_cancelled = await _drain_lanes()
         if authority_connection is not None:
             # After the dispatcher drained: an in-flight authority call must not see its connection closed.
             await authority_connection.close()
@@ -768,3 +925,4 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             "dispatch_crashes=%d send_failures=%d reaped_sessions=%d detached_sessions=%d",
             peer, disconnect_reason, messages, parse_errors, dispatch_crashes, send_failures, reaped_sessions, detached_sessions,
         )
+        _keep_cancellation(drain_cancelled)
