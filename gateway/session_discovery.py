@@ -27,8 +27,14 @@ async def discover_commands(authority, actor, params, *, completion=False):
         if params.get('profile') and not profile_matches_home(params['profile'], home):
             raise AuthorityRefusal('profile_mismatch')
         from gateway.run import _profile_runtime_scope
+        from tools.skills_tool import root_signature_memo
         from tui_gateway.command_discovery import command_catalog, slash_completions
-        with _profile_runtime_scope(home):
+        # One pass signs each skills root once. The catalog asks for the signature twice per call
+        # (the published-commands lookup and the skill index), and each walk is ~500 ``stat`` calls: in
+        # a gateway running 300+ threads every one of them releases and re-takes the GIL, so a walk that
+        # costs 12 ms alone cost 0.5-10 s here and held the Desktop's palette (and, behind it, its
+        # drops and Stop) past the 30 s request deadline. The memo lives for this call only.
+        with _profile_runtime_scope(home), root_signature_memo():
             return (slash_completions(params.get('text', ''), scope=scope) if completion
                     else command_catalog(scope=scope))
 
