@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import sys
 import subprocess
 import time
 import unicodedata
@@ -352,6 +353,27 @@ def _is_managed_scratch_path(p: Path) -> bool:
     return _managed_scratch_path_info(p)[0]
 
 
+def _rmtree_scratch(path: Path) -> None:
+    """``rmtree`` for a validated managed scratch dir.
+
+    On macOS a worker that runs a tool with a fake ``$HOME`` inside its workspace
+    leaves folders such as ``Documents`` or ``Library/Application Support`` that the
+    OS stamps with the ACL ``group:everyone deny delete``. ``rmtree`` removes their
+    contents but not the folders, so the whole workspace silently stayed behind.
+    Strip extended ACLs from the (already containment-checked) tree and retry once.
+    """
+    shutil.rmtree(path, ignore_errors=True)
+    if not path.exists() or sys.platform != "darwin":
+        return
+    try:
+        subprocess.run(["/bin/chmod", "-R", "-N", str(path)], capture_output=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _kb._log.warning("Cannot clear ACLs on scratch workspace %s: %s", path, exc)
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        _kb._log.warning("Scratch workspace still present after cleanup: %s", path)
+
+
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
     """Remove a task's scratch workspace dir and kill its stale tmux session.
     Called from :func:`complete_task` after the transaction commits; best-effort
@@ -397,7 +419,7 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             if _is_managed_scratch_path(wp):
                 if not _defer_shared_workspace_cleanup(conn, task_id, path):
                     release_lsp_clients(str(wp))
-                    shutil.rmtree(wp, ignore_errors=True)
+                    _rmtree_scratch(wp)
                     _kb._log.debug("Removed scratch workspace: %s", wp)
             else:
                 _kb._log.warning(
@@ -524,7 +546,7 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
                 if _defer_shared_workspace_cleanup(conn, parent_id, ws_path):
                     continue
                 release_lsp_clients(str(wp))
-                shutil.rmtree(wp, ignore_errors=True)
+                _rmtree_scratch(wp)
                 _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
     except Exception:
         pass  # best-effort

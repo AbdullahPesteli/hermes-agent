@@ -339,7 +339,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 continue
             if kbw._defer_shared_workspace_cleanup(conn, row["id"], path):
                 continue
-            shutil.rmtree(path, ignore_errors=True)
+            kbw._rmtree_scratch(path)
             if not path.exists():
                 removed_ws += 1
 
